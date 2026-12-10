@@ -1,12 +1,13 @@
 id = "io.github.barrywang.arthas"
 name = "Arthas Idea"
-version = "0.1.5"
+version = "0.1.6"
 description = "Generate Arthas commands (watch, trace, stack, tt, ognl, ...) for the Java class, method or field at the caret. A port of arthas-idea-plugin."
 authors = ["barrywang"]
 license = "Apache-2.0"
 categories = ["tools"]
 engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
+icon = "arthas-icon.svg"
 activation = ["on-command:*"]
 
 [capabilities]
