@@ -3,9 +3,10 @@
 //! time; JDK types get a value of their own. Everything here is a starting point for
 //! the user to edit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use openidea_plugin::FileKind;
 
 use crate::java::{FieldInfo, Literal, Source};
 
@@ -13,6 +14,10 @@ use crate::java::{FieldInfo, Literal, Source};
 pub trait Sources {
     fn source(&mut self, fqn: &str) -> Option<Source>;
 
+    /// The directories whose files could not be listed for lack of an `fs.read` grant.
+    fn denied_roots(&self) -> &[String] {
+        &[]
+    }
 }
 
 /// A sampler over no project: only JDK types get a value.
@@ -108,6 +113,10 @@ impl<'a> Sampler<'a> {
         &self.missing
     }
 
+    /// The directories that could not be searched on disk for lack of an `fs.read` grant.
+    pub fn denied_roots(&self) -> &[String] {
+        self.sources.denied_roots()
+    }
 
     /// The text of a sample value for a parameter or field of type `raw`, written in `ctx`.
     pub fn sample(&mut self, raw: &str, ctx: &Source) -> String {
@@ -405,18 +414,28 @@ fn json(v: &Value) -> String {
 /// Searching only the invoking window's project therefore finds no source for them and the
 /// sample JSON comes out empty, so every open project is searched — the invoking one first.
 ///
-/// The plugin deliberately stays within `project.read`: modules that are not open in OpenIDEA
-/// are not read from disk, avoiding a machine-specific high-risk `fs.read` permission.
+/// A module that is neither open nor a workspace member is out of reach of `project.read`
+/// (an attached Maven module of an open project is not readable either), so the directories
+/// above the invoking project are searched on disk as a last resort, which needs an
+/// `fs.read` grant for them.
 pub struct ProjectSources {
     projects: Vec<openidea_plugin::host::Project>,
     cache: HashMap<String, Option<String>>,
+    /// The directories above the invoking project: a sibling module lives in one of them.
+    roots: Vec<String>,
+    /// The roots whose listing was refused for lack of an `fs.read` grant.
+    denied: Vec<String>,
+    disk: Option<Box<dyn Disk>>,
+    /// Directory listings and file texts read from disk, kept for the whole command.
+    listings: HashMap<String, Option<Vec<(String, FileKind)>>>,
+    texts: HashMap<String, Option<String>>,
 }
 
 impl ProjectSources {
     /// Every open project: the invoking window's first, then the others.
     pub fn open() -> Self {
         let mut projects: Vec<openidea_plugin::host::Project> = Vec::new();
-        let mut roots = Vec::new();
+        let mut roots: Vec<String> = Vec::new();
         let invoking = openidea_plugin::host::invoking_project();
         let others = openidea_plugin::host::projects().unwrap_or_default();
         for project in invoking.into_iter().chain(others) {
@@ -426,9 +445,15 @@ impl ProjectSources {
                 projects.push(project);
             }
         }
+        let above = roots.first().map(|root| ancestors(root)).unwrap_or_default();
         ProjectSources {
             projects,
             cache: HashMap::new(),
+            roots: above,
+            denied: Vec::new(),
+            disk: Some(Box::new(HostDisk)),
+            listings: HashMap::new(),
+            texts: HashMap::new(),
         }
     }
 
@@ -452,6 +477,34 @@ impl ProjectSources {
         }
         search_by_symbols(project, simple, package)
     }
+
+    /// The source of `fqn` in the modules on disk that no open project covers. A granted
+    /// root that was searched without a hit ends the search: a wider one repeats it.
+    fn find_on_disk(&mut self, fqn: &str) -> Option<String> {
+        let Some(disk) = self.disk.take() else { return None };
+        let (top, _) = fqn.split_once('$').unwrap_or((fqn, ""));
+        let package = package_of(top).to_owned();
+        let rel = format!("{}.java", top.replace('.', "/"));
+        let mut found = None;
+        let mut refused = Vec::new();
+        for root in self.roots.clone() {
+            match scan(&*disk, &mut self.listings, &mut self.texts, &root, &rel, &package) {
+                Ok(Some(text)) => {
+                    found = Some(text);
+                    break;
+                }
+                Ok(None) => break,
+                Err(Denied) => refused.push(root),
+            }
+        }
+        self.disk = Some(disk);
+        for root in refused {
+            if !self.denied.contains(&root) {
+                self.denied.push(root);
+            }
+        }
+        found
+    }
 }
 
 impl Sources for ProjectSources {
@@ -459,10 +512,162 @@ impl Sources for ProjectSources {
         if let Some(cached) = self.cache.get(fqn) {
             return cached.as_ref().map(|t| Source::new(t));
         }
-        let found = self.projects.iter().find_map(|project| self.find_in(project, fqn));
+        let in_projects = self.projects.iter().find_map(|project| self.find_in(project, fqn));
+        let found = match in_projects {
+            Some(text) => Some(text),
+            None => self.find_on_disk(fqn),
+        };
         self.cache.insert(fqn.to_owned(), found.clone());
         found.map(|t| Source::new(&t))
     }
+
+    fn denied_roots(&self) -> &[String] {
+        &self.denied
+    }
+}
+
+/// Files outside the open projects, read through an `fs.read` grant.
+pub trait Disk {
+    /// The entries of a directory, `None` when it is not one or does not exist.
+    fn entries(&self, path: &str) -> Result<Option<Vec<(String, FileKind)>>, Denied>;
+    /// The text of a file, `None` when it is not a readable text file.
+    fn text(&self, path: &str) -> Result<Option<String>, Denied>;
+}
+
+/// No `fs.read` grant covers the path.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Denied;
+
+struct HostDisk;
+
+impl Disk for HostDisk {
+    fn entries(&self, path: &str) -> Result<Option<Vec<(String, FileKind)>>, Denied> {
+        match openidea_plugin::host::fs::read_dir(path) {
+            Ok(entries) => Ok(Some(entries.into_iter().map(|e| (e.name, e.kind)).collect())),
+            Err(openidea_plugin::Error::Denied(_)) => Err(Denied),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn text(&self, path: &str) -> Result<Option<String>, Denied> {
+        match openidea_plugin::host::fs::read_file(path) {
+            Ok(text) => Ok(Some(text)),
+            Err(openidea_plugin::Error::Denied(_)) => Err(Denied),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// The directories above `root`, nearest first: a sibling module lives in one of them.
+fn ancestors(root: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut path = root.trim_end_matches(['/', '\\']);
+    for _ in 0..3 {
+        let Some(cut) = path.rfind(['/', '\\']) else { break };
+        if cut == 0 {
+            break;
+        }
+        path = &path[..cut];
+        out.push(path.to_owned());
+    }
+    out
+}
+
+/// Directories that hold no sources of their own: build output, and the `src` tree itself,
+/// whose files are found from the module directory above it.
+const SKIP_DIRS: &[&str] = &[
+    "src", "target", "build", "out", "dist", "node_modules", "resources", "bin", "logs", "docs", "test", "tmp",
+];
+/// `module/submodule/src/main/java` is two levels below the workspace root; one more
+/// covers a module nested in a group.
+const MAX_DEPTH: usize = 3;
+/// A bound on the host calls one lookup may spend on a tree it does not know.
+const MAX_DIRS: usize = 700;
+
+/// The file `rel` (a package path such as `a/b/C.java`) under `root`, by walking the module
+/// directories breadth first, nearest first.
+fn scan(
+    disk: &dyn Disk,
+    listings: &mut HashMap<String, Option<Vec<(String, FileKind)>>>,
+    texts: &mut HashMap<String, Option<String>>,
+    root: &str,
+    rel: &str,
+    package: &str,
+) -> Result<Option<String>, Denied> {
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    queue.push_back((root.trim_end_matches(['/', '\\']).to_owned(), 0));
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        visited += 1;
+        if visited > MAX_DIRS {
+            break;
+        }
+        let Some(entries) = entries_of(disk, listings, &dir)? else { continue };
+        let has = |name: &str| entries.iter().any(|(n, _)| n == name);
+        if has("src") {
+            for layout in ["src/main/java", "src/test/java"] {
+                if let Some(text) = source_at(disk, texts, &format!("{dir}/{layout}/{rel}"), package)? {
+                    return Ok(Some(text));
+                }
+            }
+        }
+        if let Some(first) = rel.split('/').next().filter(|part| !part.is_empty()) {
+            if has(first) {
+                if let Some(text) = source_at(disk, texts, &format!("{dir}/{rel}"), package)? {
+                    return Ok(Some(text));
+                }
+            }
+        }
+        if depth < MAX_DEPTH {
+            let mut subdirs: Vec<&String> = entries
+                .iter()
+                .filter(|(name, kind)| *kind == FileKind::Directory && !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()))
+                .map(|(name, _)| name)
+                .collect();
+            // The module of a type is often named after its package (`wms-is` for
+            // `com.wumart.scm.wms.is…`): look there first.
+            subdirs.sort_by_cached_key(|name| std::cmp::Reverse(score(name, package)));
+            for name in subdirs {
+                queue.push_back((format!("{dir}/{name}"), depth + 1));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// How likely `name` holds `package`: its parts (`wms-is` → `wms`, `is`) appearing in it.
+fn score(name: &str, package: &str) -> usize {
+    name.split(['-', '_', '.']).filter(|part| part.len() > 1 && package.contains(part)).count()
+}
+
+fn entries_of(
+    disk: &dyn Disk,
+    listings: &mut HashMap<String, Option<Vec<(String, FileKind)>>>,
+    dir: &str,
+) -> Result<Option<Vec<(String, FileKind)>>, Denied> {
+    if let Some(cached) = listings.get(dir) {
+        return Ok(cached.clone());
+    }
+    let entries = disk.entries(dir)?;
+    listings.insert(dir.to_owned(), entries.clone());
+    Ok(entries)
+}
+
+fn source_at(
+    disk: &dyn Disk,
+    texts: &mut HashMap<String, Option<String>>,
+    path: &str,
+    package: &str,
+) -> Result<Option<String>, Denied> {
+    if !texts.contains_key(path) {
+        let text = disk.text(path)?;
+        texts.insert(path.to_owned(), text);
+    }
+    Ok(texts
+        .get(path)
+        .and_then(|text| text.as_ref())
+        .filter(|text| is_package_source(text, package))
+        .cloned())
 }
 
 /// The first file matching `glob` whose `package` declaration is the wanted one.
@@ -622,15 +827,15 @@ mod tests {
         let mock = openidea_plugin::mock::MockHost::install();
         mock.add_file(
             "wms-is/wms-is-api/src/main/java/com/wumart/scm/wms/is/api/query/grs/GrsPickTaskQuery.java",
-            include_str!("fixtures/GrsPickTaskQuery.java"),
+            include_str!("../../wms-is/wms-is-api/src/main/java/com/wumart/scm/wms/is/api/query/grs/GrsPickTaskQuery.java"),
         );
         mock.add_file(
             "framework/core/src/main/java/com/wumart/scm/framework/core/arch/service/contract/BaseQuery.java",
-            include_str!("fixtures/BaseQuery.java"),
+            include_str!("../../framework/core/src/main/java/com/wumart/scm/framework/core/arch/service/contract/BaseQuery.java"),
         );
         mock.add_file(
             "framework/core/src/main/java/com/wumart/scm/framework/core/support/query/PageRequest.java",
-            include_str!("fixtures/PageRequest.java"),
+            include_str!("../../framework/core/src/main/java/com/wumart/scm/framework/core/support/query/PageRequest.java"),
         );
         let mut sampler = Sampler::new(Box::new(ProjectSources::open()), JsonLib::Fastjson);
         let ctx = Source::new("package p; class C {}");
@@ -685,6 +890,44 @@ mod tests {
         assert!(out.contains(r#"\"id\":0"#), "{out}");
         assert!(out.contains(r#"\"selectedColumnList\":[\" \"]"#), "{out}");
         assert!(sampler.missing().is_empty(), "{:?}", sampler.missing());
+    }
+
+    #[test]
+    fn a_type_of_a_module_that_is_not_open_is_read_from_disk() {
+        // `wms-is` and `framework` are neither open nor workspace members: `project.read`
+        // cannot reach them, so the sources come from the directories above the project.
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "editor.read", "clipboard", "fs.read:/w"]);
+        mock.set_project_root(Some("/w/wms-web"));
+        mock.add_external_file(
+            "/w/wms-is/wms-is-api/src/main/java/com/wumart/scm/wms/is/api/query/grs/GrsPickTaskQuery.java",
+            "package com.wumart.scm.wms.is.api.query.grs;\
+             import com.wumart.scm.framework.core.arch.service.contract.BaseQuery;\
+             public class GrsPickTaskQuery extends BaseQuery { private Long whId; private String pickTaskNo; }",
+        );
+        mock.add_external_file(
+            "/w/framework/core/src/main/java/com/wumart/scm/framework/core/arch/service/contract/BaseQuery.java",
+            "package com.wumart.scm.framework.core.arch.service.contract;\
+             public abstract class BaseQuery { private Long id; }",
+        );
+        let mut sampler = Sampler::new(Box::new(ProjectSources::open()), JsonLib::Fastjson);
+        let ctx = Source::new("package p; class C {}");
+        let out = sampler.sample("com.wumart.scm.wms.is.api.query.grs.GrsPickTaskQuery", &ctx);
+        assert!(out.contains(r#"\"whId\":0"#), "{out}");
+        assert!(out.contains(r#"\"pickTaskNo\":\" \""#), "{out}");
+        assert!(out.contains(r#"\"id\":0"#), "{out}");
+        assert!(sampler.missing().is_empty(), "{:?}", sampler.missing());
+        assert!(sampler.denied_roots().is_empty(), "{:?}", sampler.denied_roots());
+    }
+
+    #[test]
+    fn a_missing_fs_grant_is_reported() {
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "editor.read", "clipboard"]);
+        mock.set_project_root(Some("/w/wms-web"));
+        let mut sources = ProjectSources::open();
+        assert!(sources.source("com.wumart.scm.wms.is.api.query.grs.GrsPickTaskQuery").is_none());
+        assert_eq!(sources.denied_roots(), ["/w".to_owned()]);
     }
 
     #[test]

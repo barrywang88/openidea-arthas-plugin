@@ -44,9 +44,9 @@ impl Plugin for Arthas {
         };
         host::copy_to_clipboard(&command)?;
         let title = if chinese() {
-            "Arthas Idea 0.1.13 — 命令已复制"
+            "Arthas Idea 0.1.12 — 命令已复制"
         } else {
-            "Arthas Idea 0.1.13 — command copied"
+            "Arthas Idea 0.1.12 — command copied"
         };
         let mut body = command.clone();
         if id == "vmtool" {
@@ -63,22 +63,58 @@ impl Plugin for Arthas {
             }
         }
         let missing = sampler.missing().to_vec();
+        let denied = sampler.denied_roots().to_vec();
         if !missing.is_empty() {
-            body.push_str(&missing_hint(&missing));
+            body.push_str(&missing_hint(&missing, &denied));
         }
         host::notify(NotificationLevel::Info, title, &body);
+        if !missing.is_empty() && !denied.is_empty() {
+            offer_permission(&denied);
+        }
         Ok(Some(command))
     }
 }
 
 /// What to tell the user about the project types whose source was not found: their
 /// fields are missing from the sample JSON, which is why it can come out as `{}`.
-fn missing_hint(missing: &[String]) -> String {
+fn missing_hint(missing: &[String], denied: &[String]) -> String {
     let list = missing.iter().map(|t| format!("\n  - {t}")).collect::<String>();
-    if chinese() {
-        format!("\n\n未找到以下类型的源码，其字段未写入示例 JSON：{list}\n\n请在 OpenIDEA 中打开这些类型所在的 Maven 模块后重试；插件只读取已打开项目，不读取项目外的文件。")
+    let grant = if denied.is_empty() {
+        String::new()
     } else {
-        format!("\n\nNo source found for these types, so their fields are missing from the sample JSON:{list}\n\nOpen the Maven modules that contain these types in OpenIDEA and retry; the plugin only reads open projects and never reads files outside them.")
+        let dirs = denied.join(", ");
+        if chinese() {
+            format!("\n\n这些类型不在已打开的项目里，插件已尝试直接读取 {dirs}，但没有读取权限。授予 fs.read 后即可生成完整 JSON。")
+        } else {
+            format!("\n\nThese types are in no open project; reading {dirs} directly was refused. Grant fs.read to get the full JSON.")
+        }
+    };
+    if chinese() {
+        format!("\n\n未找到以下类型的源码，其字段未写入示例 JSON（请确认对应模块已在 OpenIDEA 中打开）：{list}{grant}")
+    } else {
+        format!(
+            "\n\nNo source found for these types, so their fields are missing from the sample JSON (open their module in OpenIDEA):{list}{grant}"
+        )
+    }
+}
+
+/// Offers the permissions page, where the `fs.read` grant that reads the modules which
+/// are not open can be given.
+fn offer_permission(denied: &[String]) {
+    let dirs = denied.join(", ");
+    let (title, body) = if chinese() {
+        (
+            "Arthas Idea — 需要读取权限",
+            format!("读取 {dirs} 需要 fs.read 权限，授予后跨模块的查询对象就能生成完整 JSON。是否打开权限页？"),
+        )
+    } else {
+        (
+            "Arthas Idea — read permission needed",
+            format!("Reading {dirs} needs an fs.read grant; with it a query object of another module gets its full JSON. Open the permissions page?"),
+        )
+    };
+    if host::confirm(title, &body).unwrap_or(false) {
+        let _ = host::open_permissions();
     }
 }
 
