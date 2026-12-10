@@ -1,0 +1,188 @@
+//! Arthas Idea: generates Arthas commands for the Java class, method or field at the
+//! caret. A port of the IntelliJ plugin arthas-idea-plugin to OpenIDEA.
+//!
+//! OpenIDEA plugins run in a WebAssembly sandbox without a Java semantic model, so the
+//! file is read as text ([`java`]) and the commands are copied to the clipboard, ready
+//! to be pasted into an Arthas session. Values under Settings › Plugins › Arthas Idea
+//! fill in the `-n`, `-x`, classloader hash and other options.
+//!
+//! Build: `cargo build --release --target wasm32-wasip2` and copy
+//! `target/wasm32-wasip2/release/openidea_arthas_plugin.wasm` to `dist/plugin.wasm`.
+
+mod commands;
+mod java;
+mod sample;
+
+use sample::{JsonLib, ProjectSources, Sampler};
+use openidea_plugin::host::{self, setting_number, setting_string};
+use openidea_plugin::{Error, Invocation, NotificationLevel, Plugin, Position, register_plugin};
+
+#[derive(Default)]
+struct Arthas;
+
+impl Plugin for Arthas {
+    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+        let settings = settings();
+        // Only commands about the caret's element read the editor.
+        let found = if commands::reads_editor(id) { at_caret(ctx)? } else { None };
+        let (located, source) = match found {
+            Some((src, located)) => (Some(located), src),
+            None => (None, java::Source::new("")),
+        };
+        let json = setting_string("jsonLib").unwrap_or_default();
+        let mut sampler = Sampler::new(Box::new(ProjectSources::new(ctx.project())), JsonLib::from_setting(&json));
+        let command = match commands::generate(id, located.as_ref(), &settings, &mut sampler, &source) {
+            Ok(Some(command)) => command,
+            Ok(None) => return Err(Error::NotFound(format!("command {id}"))),
+            Err(reason) => {
+                let (title, body) = message(&reason);
+                host::notify(NotificationLevel::Warning, title, body);
+                return Ok(None);
+            }
+        };
+        host::copy_to_clipboard(&command)?;
+        let title = if chinese() {
+            "Arthas Idea 0.1.3 — 命令已复制"
+        } else {
+            "Arthas Idea 0.1.3 — command copied"
+        };
+        let mut body = command.clone();
+        if id == "vmtool" {
+            let on_instance_method = located.as_ref().and_then(|l| l.member.as_ref()).is_some_and(|m| {
+                m.is_method() && !m.is_static && m.name != "<init>"
+            });
+            if !on_instance_method {
+                let hint = if chinese() {
+                    "\n\n提示：请将光标放在要调用的实例方法名上（如 expressFreeze），才会生成带 --express 和 JSON 参数的命令；仅类名/字段只会生成 instances[0]。"
+                } else {
+                    "\n\nTip: put the caret on an instance method name to get --express with sample JSON parameters."
+                };
+                body.push_str(hint);
+            }
+        }
+        host::notify(NotificationLevel::Info, title, &body);
+        Ok(Some(command))
+    }
+}
+
+register_plugin!(Arthas);
+
+fn settings() -> commands::Settings {
+    let count = |key: &str, fallback: u32| setting_number(key).map(|n| n as u32).filter(|n| *n > 0).unwrap_or(fallback);
+    let defaults = commands::Settings::default();
+    // The schema's default shows in the settings page; an emptied field falls back to it.
+    let text = |key: &str, fallback: &str| {
+        let value = setting_string(key).unwrap_or_default();
+        if value.trim().is_empty() { fallback.to_owned() } else { value.trim().to_owned() }
+    };
+    commands::Settings {
+        classloader_hash: text("classloaderHash", ""),
+        invoke_count: count("invokeCount", defaults.invoke_count),
+        expand_depth: count("expandDepth", defaults.expand_depth),
+        monitor_count: count("monitorCount", defaults.monitor_count),
+        monitor_interval: count("monitorInterval", defaults.monitor_interval),
+        time_tunnel_count: count("timeTunnelCount", defaults.time_tunnel_count),
+        vmtool_limit: count("vmtoolLimit", defaults.vmtool_limit),
+        telnet_ip: text("telnetIp", &defaults.telnet_ip),
+        telnet_port: count("telnetPort", 3658),
+        profiler_event: text("profilerEvent", &defaults.profiler_event),
+    }
+}
+
+/// The type, method or field at the caret of the focused Java editor.
+fn at_caret(ctx: &Invocation) -> Result<Option<(java::Source, java::Located)>, Error> {
+    let editor = ctx.editor().ok_or("no file is open in the editor")?;
+    let document = editor.document()?;
+    if editor.language() != "java" && !editor.path().ends_with(".java") {
+        return Err(Error::Invalid(if chinese() { "请在 Java 文件中使用" } else { "Open a Java file first" }.into()));
+    }
+    let position = editor.selections()?.first().map(|r| r.start).unwrap_or(Position::new(0, 0));
+    let offset = openidea_plugin::text::offset(&document.text, position).unwrap_or(0);
+    let source = java::Source::new(&document.text);
+    Ok(source.locate(offset).map(|located| (source, located)))
+}
+
+fn chinese() -> bool {
+    host::locale().to_ascii_lowercase().starts_with("zh")
+}
+
+fn message(reason: &str) -> (&'static str, &'static str) {
+    let zh = chinese();
+    match reason {
+        "PUT_CARET_IN_CLASS" if zh => ("无法生成 Arthas 命令", "请将光标放在 Java 类（或其方法、字段）上。"),
+        "PUT_CARET_IN_CLASS" => ("No Arthas command", "Put the caret inside a Java class, method or field."),
+        "PUT_CARET_ON_STATIC_FIELD" if zh => ("无法生成 Arthas 命令", "请将光标放在 static 字段上。"),
+        "PUT_CARET_ON_STATIC_FIELD" => ("No Arthas command", "Put the caret on a static field."),
+        "PUT_CARET_ON_STATIC_MEMBER" if zh => ("无法生成 Arthas 命令", "请将光标放在 static 字段或 static 方法上。"),
+        "PUT_CARET_ON_STATIC_MEMBER" => ("No Arthas command", "Put the caret on a static field or a static method."),
+        "PUT_CARET_ON_INSTANCE_FIELD" if zh => ("无法生成 Arthas 命令", "请将光标放在非 static 字段上。"),
+        "PUT_CARET_ON_INSTANCE_FIELD" => ("No Arthas command", "Put the caret on a non-static field."),
+        _ if zh => ("无法生成 Arthas 命令", "请将光标放在字段上。"),
+        _ => ("No Arthas command", "Put the caret on a field."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    const SAMPLE: &str = "package demo;\nclass Order {\n    static String NAME = \"x\";\n    int count;\n    void run() {}\n}\n";
+
+    /// A Java editor with the caret on `needle`.
+    fn open(needle: &str) -> MockHost {
+        let line = SAMPLE.lines().position(|l| l.contains(needle)).unwrap() as u32;
+        let text = SAMPLE.lines().nth(line as usize).unwrap();
+        let column = (text.find(needle).unwrap() + needle.len() / 2) as u32;
+        let host = MockHost::install();
+        host.open_editor("/project/src/main/java/demo/Order.java", "java", SAMPLE, &[(line, column, line, column)]);
+        host
+    }
+
+    #[test]
+    fn watch_copies_the_command_for_the_method_at_the_caret() {
+        let host = open("void run() {}");
+        let out = Arthas.run_command("watch", &host.invocation(), None).unwrap();
+        let expected = "watch demo.Order run '{params,returnObj,throwExp}' -n 10 -x 3";
+        assert_eq!(out.as_deref(), Some(expected));
+        assert_eq!(host.clipboard().as_deref(), Some(expected));
+        assert_eq!(host.notifications()[0].level, NotificationLevel::Info);
+    }
+
+    #[test]
+    fn a_static_field_without_the_editor_being_read_by_fixed_commands() {
+        let host = open("static String NAME");
+        let out = Arthas.run_command("getstatic", &host.invocation(), None).unwrap();
+        assert_eq!(out.as_deref(), Some("getstatic demo.Order NAME -x 3"));
+    }
+
+    #[test]
+    fn settings_from_the_settings_page_are_used() {
+        let host = MockHost::install();
+        host.set_setting("telnetPort", "8563");
+        host.set_setting("invokeCount", "7");
+        let out = Arthas.run_command("telnet", &host.invocation(), None).unwrap();
+        assert_eq!(out.as_deref(), Some("telnet 127.0.0.1 8563"));
+    }
+
+    #[test]
+    fn a_wrong_caret_is_explained_in_the_ide_language() {
+        let host = MockHost::install();
+        host.set_locale("zh-CN");
+        host.open_editor("/project/src/Order.java", "java", "class Order { void run() {} }\n", &[(0, 6, 0, 6)]);
+        assert_eq!(Arthas.run_command("getstatic", &host.invocation(), None).unwrap(), None);
+        let note = &host.notifications()[0];
+        assert_eq!((note.level, note.body.as_str()), (NotificationLevel::Warning, "请将光标放在字段上。"));
+        assert!(host.clipboard().is_none());
+    }
+
+    #[test]
+    fn context_commands_need_a_java_file() {
+        let host = MockHost::install();
+        host.open_editor("/project/notes.txt", "text", "hello", &[(0, 1, 0, 1)]);
+        let err = Arthas.run_command("watch", &host.invocation(), None).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)));
+        // A command that does not look at the editor still works there.
+        assert_eq!(Arthas.run_command("jvm", &host.invocation(), None).unwrap().as_deref(), Some("jvm"));
+    }
+}

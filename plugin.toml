@@ -1,0 +1,429 @@
+id = "io.github.barrywang.arthas"
+name = "Arthas Idea"
+version = "0.1.3"
+description = "Generate Arthas commands (watch, trace, stack, tt, ognl, ...) for the Java class, method or field at the caret. A port of arthas-idea-plugin."
+authors = ["barrywang"]
+license = "Apache-2.0"
+categories = ["tools"]
+engines.openidea = "^1.21"
+wasm = "dist/plugin.wasm"
+activation = ["on-command:*"]
+
+[capabilities]
+required = ["editor.read", "clipboard", "project.read"]
+
+[contributes.settings]
+schema = "settings.schema.json"
+
+# ---- Commands on the Java element at the caret (editor context menu > Arthas) ----
+
+[[contributes.commands]]
+id = "watch"
+title = "Watch"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "watch-stack"
+title = "Watch Print Stack"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "trace"
+title = "Trace"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "stack"
+title = "Stack"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "monitor"
+title = "Monitor"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "tt"
+title = "Time Tunnel"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "jad"
+title = "Decompile Class (jad)"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "ognl"
+title = "Ognl Static Field or Method"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "ognl-set"
+title = "Set Static Field (ognl)"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "vmtool-set-field"
+title = "Set Instance Field (vmtool)"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "getstatic"
+title = "Get Static Field"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "vmtool"
+title = "Vmtool Get Instance Invoke Method Field"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "vmtool-instances"
+title = "Vmtool Get Instances"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "sc"
+title = "Search Class (sc -d)"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "sm"
+title = "Search Method (sm -d)"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "dump"
+title = "Dump Class Bytecode"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "logger"
+title = "Logger"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "classloader"
+title = "List ClassLoaders (classloader -l)"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "mc"
+title = "Memory Compile (mc)"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "retransform"
+title = "Retransform Class"
+category = "Arthas"
+
+# ---- Commands that need no Java context (Tools menu) ----
+
+[[contributes.commands]]
+id = "boot"
+title = "Attach (arthas-boot)"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "telnet"
+title = "Connect (telnet)"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "dashboard"
+title = "Dashboard"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "thread"
+title = "All Threads"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "thread-highest"
+title = "Busiest Threads (thread -i 3000 -n 5)"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "thread-blocked"
+title = "Deadlock (thread -b)"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "jvm"
+title = "JVM Info"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "heapdump"
+title = "Heap Dump"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "sysprop"
+title = "System Properties"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "sysenv"
+title = "System Environment"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "perfcounter"
+title = "Perf Counters (perfcounter -d)"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "vmoption"
+title = "VM Options"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "ognl-properties"
+title = "Ognl: System Properties"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "ognl-env"
+title = "Ognl: System Environment"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "profiler-start"
+title = "Profiler Start"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "profiler-stop"
+title = "Profiler Stop"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "profiler-resume"
+title = "Profiler Resume"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "options"
+title = "Options"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "reset"
+title = "Reset All Enhancers"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "stop"
+title = "Stop Arthas Server"
+category = "Arthas"
+
+[[contributes.commands]]
+id = "version"
+title = "Version"
+category = "Arthas"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "watch"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "watch-stack"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "trace"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "stack"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "monitor"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "tt"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "jad"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "ognl"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "ognl-set"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "vmtool-set-field"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "getstatic"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "vmtool"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "vmtool-instances"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "sc"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "sm"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "dump"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "logger"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "classloader"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "mc"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "retransform"
+submenu = "Arthas Idea"
+when = "editorLangId == java"
+
+[[contributes.menus]]
+menu = "tools"
+command = "boot"
+
+[[contributes.menus]]
+menu = "tools"
+command = "telnet"
+
+[[contributes.menus]]
+menu = "tools"
+command = "dashboard"
+
+[[contributes.menus]]
+menu = "tools"
+command = "thread"
+
+[[contributes.menus]]
+menu = "tools"
+command = "thread-highest"
+
+[[contributes.menus]]
+menu = "tools"
+command = "thread-blocked"
+
+[[contributes.menus]]
+menu = "tools"
+command = "jvm"
+
+[[contributes.menus]]
+menu = "tools"
+command = "heapdump"
+
+[[contributes.menus]]
+menu = "tools"
+command = "sysprop"
+
+[[contributes.menus]]
+menu = "tools"
+command = "sysenv"
+
+[[contributes.menus]]
+menu = "tools"
+command = "perfcounter"
+
+[[contributes.menus]]
+menu = "tools"
+command = "vmoption"
+
+[[contributes.menus]]
+menu = "tools"
+command = "ognl-properties"
+
+[[contributes.menus]]
+menu = "tools"
+command = "ognl-env"
+
+[[contributes.menus]]
+menu = "tools"
+command = "profiler-start"
+
+[[contributes.menus]]
+menu = "tools"
+command = "profiler-stop"
+
+[[contributes.menus]]
+menu = "tools"
+command = "profiler-resume"
+
+[[contributes.menus]]
+menu = "tools"
+command = "options"
+
+[[contributes.menus]]
+menu = "tools"
+command = "reset"
+
+[[contributes.menus]]
+menu = "tools"
+command = "stop"
+
+[[contributes.menus]]
+menu = "tools"
+command = "version"

@@ -1,0 +1,73 @@
+{
+  "properties": {
+    "classloaderHash": {
+      "type": "string",
+      "title": "ClassLoader hash",
+      "description": "Appended as -c <hash> to ognl, mc and other classloader-scoped commands. Empty: let Arthas pick the classloader.",
+      "default": ""
+    },
+    "invokeCount": {
+      "type": "integer",
+      "title": "Invoke count (-n) for watch and trace",
+      "default": 10
+    },
+    "expandDepth": {
+      "type": "integer",
+      "title": "Expand depth (-x)",
+      "default": 3
+    },
+    "monitorCount": {
+      "type": "integer",
+      "title": "Monitor: number of cycles (-n)",
+      "default": 10
+    },
+    "monitorInterval": {
+      "type": "integer",
+      "title": "Monitor: seconds per cycle",
+      "default": 10
+    },
+    "timeTunnelCount": {
+      "type": "integer",
+      "title": "Time Tunnel: calls to record (-n)",
+      "default": 5
+    },
+    "vmtoolLimit": {
+      "type": "integer",
+      "title": "vmtool: instances to fetch (--limit)",
+      "default": 5
+    },
+    "telnetIp": {
+      "type": "string",
+      "title": "Arthas server IP",
+      "default": "127.0.0.1"
+    },
+    "telnetPort": {
+      "type": "integer",
+      "title": "Arthas telnet port",
+      "default": 3658
+    },
+    "profilerEvent": {
+      "type": "string",
+      "title": "Profiler event",
+      "enum": [
+        "cpu",
+        "alloc",
+        "wall",
+        "lock",
+        "itimer"
+      ],
+      "default": "cpu"
+    },
+    "jsonLib": {
+      "type": "string",
+      "enum": [
+        "fastjson",
+        "fastjson2",
+        "jackson",
+        "gson"
+      ],
+      "title": "JSON parser for sample values",
+      "default": "fastjson"
+    }
+  }
+}

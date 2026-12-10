@@ -1,0 +1,23 @@
+[package]
+name = "openidea-arthas-plugin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone: not a member of any parent workspace (different target).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# GitHub is hard to reach from some networks; a checkout of the OpenIDEA
+# repository works too: openidea-plugin = { path = "../openidea/sdk/rust/openidea-plugin" }
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.58" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
