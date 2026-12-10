@@ -78,6 +78,24 @@ impl Member {
             body: None,
         }
     }
+
+    /// A method recovered from a call site when its declaration is not in the project.
+    pub fn inferred_method(name: &str, params: Vec<String>) -> Self {
+        Member {
+            kind: MemberKind::Method,
+            name: name.to_owned(),
+            class_kind: ClassKind::Class,
+            raw_params: params.clone(),
+            params,
+            is_static: false,
+            is_final: false,
+            ty: String::new(),
+            tok_start: 0,
+            tok_end: 0,
+            name_tok: 0,
+            body: None,
+        }
+    }
 }
 
 /// A field as far as a sample value needs to know it.
@@ -156,6 +174,9 @@ pub struct Call {
     pub class: String,
     /// Name of the invoked method.
     pub method: String,
+    /// Types inferred for the expressions passed at the call site.
+    /// `None` means the source model could not resolve that argument.
+    pub arg_types: Vec<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -726,22 +747,81 @@ impl Source {
 
     /// The fields declared by the type `chain` names, from the file's outer type inwards.
     pub fn fields(&self, chain: &[&str]) -> Vec<FieldInfo> {
-        let mut out = Vec::new();
+        let Some(owner) = self.type_decl(chain) else {
+            return Vec::new();
+        };
+        let brace = self.header_end(owner.tok_start, owner.tok_end).0;
+        let (body_lo, body_hi) = (brace + 1, self.matching(brace, owner.tok_end));
+        self.members(body_lo, body_hi, owner.class_kind)
+            .into_iter()
+            .filter(|m| m.is_field())
+            .map(|m| self.field_info(&m))
+            .collect()
+    }
+
+    /// The direct superclass of the type `chain`, resolved against this source file.
+    pub fn super_type(&self, chain: &[&str]) -> Option<String> {
+        let owner = self.type_decl(chain)?;
+        let brace = self.header_end(owner.tok_start, owner.tok_end).0;
+        let mut extends = None;
+        for k in owner.name_tok + 1..brace {
+            if self.is(k, "extends") {
+                extends = Some(k + 1);
+                break;
+            }
+        }
+        let start = extends?;
+        let end = (start..brace)
+            .find(|&k| self.is(k, "implements") || self.is(k, "permits"))
+            .unwrap_or(brace);
+        let raw = tighten(&self.tokens[start..end].iter().map(|t| &self.masked[t.start..t.end]).collect::<Vec<_>>().join(" "));
+        (!raw.is_empty()).then(|| self.resolve_type(&raw))
+    }
+
+    /// The kind of the type `chain`.
+    pub fn type_kind(&self, chain: &[&str]) -> Option<ClassKind> {
+        self.type_decl(chain).map(|m| m.class_kind)
+    }
+
+    /// Enum constants declared by the type `chain`, in source order.
+    pub fn enum_constant_names(&self, chain: &[&str]) -> Vec<String> {
+        let Some(owner) = self.type_decl(chain) else {
+            return Vec::new();
+        };
+        if owner.class_kind != ClassKind::Enum {
+            return Vec::new();
+        }
+        let brace = self.header_end(owner.tok_start, owner.tok_end).0;
+        let (body_lo, body_hi) = (brace + 1, self.matching(brace, owner.tok_end));
+        let mut names = Vec::new();
+        for name in self
+            .members(body_lo, body_hi, owner.class_kind)
+            .into_iter()
+            .filter(|m| m.is_field())
+            .map(|m| m.name)
+        {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    fn type_decl(&self, chain: &[&str]) -> Option<Member> {
         let (mut lo, mut hi) = (0, self.tokens.len());
         let mut kind = ClassKind::Class;
         for (i, name) in chain.iter().enumerate() {
-            let Some(owner) = self.members(lo, hi, kind).into_iter().find(|m| m.is_class() && m.name == **name) else {
-                return Vec::new();
-            };
-            let brace = self.header_end(owner.tok_start, owner.tok_end).0;
-            kind = owner.class_kind;
-            let (body_lo, body_hi) = (brace + 1, self.matching(brace, owner.tok_end));
-            out = self.members(body_lo, body_hi, kind).into_iter().filter(|m| m.is_field()).map(|m| self.field_info(&m)).collect();
+            let owner = self.members(lo, hi, kind).into_iter().find(|m| m.is_class() && m.name == **name)?;
             if i + 1 < chain.len() {
-                (lo, hi) = (body_lo, body_hi);
+                let brace = self.header_end(owner.tok_start, owner.tok_end).0;
+                (lo, hi) = (brace + 1, self.matching(brace, owner.tok_end));
+                kind = owner.class_kind;
+            }
+            if i + 1 == chain.len() {
+                return Some(owner);
             }
         }
-        out
+        None
     }
 
     fn field_info(&self, m: &Member) -> FieldInfo {
@@ -787,6 +867,7 @@ impl Source {
         }
         let qualified = match self.imports.iter().rev().find(|i| i.rsplit('.').next() == Some(base.as_str())) {
             Some(imported) => imported.clone(),
+            None if !base.contains('.') && self.nested_type(&base).is_some() => self.nested_type(&base).unwrap_or_default(),
             None if JAVA_LANG.contains(&base.as_str()) => format!("java.lang.{base}"),
             // One or two capital letters is a type variable (`T`, `K`): Arthas sees the erased type.
             None if self.package.is_empty() || base.len() <= 2 => return format!("{base}{arrays}"),
@@ -797,6 +878,25 @@ impl Source {
             None => format!("{}.{}", self.package, base),
         };
         format!("{qualified}{arrays}")
+    }
+
+    fn nested_type(&self, base: &str) -> Option<String> {
+        fn find(source: &Source, lo: usize, hi: usize, owner: ClassKind, prefix: &str, target: &str) -> Option<String> {
+            for member in source.members(lo, hi, owner).into_iter().filter(|m| m.is_class()) {
+                let name = if prefix.is_empty() { member.name.clone() } else { format!("{prefix}${}", member.name) };
+                if member.name == target {
+                    let qualified = if source.package.is_empty() { name } else { format!("{}.{name}", source.package) };
+                    return Some(qualified);
+                }
+                if let Some((body_lo, body_hi)) = member.body {
+                    if let Some(found) = find(source, body_lo, body_hi, member.class_kind, &name, target) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        find(self, 0, self.tokens.len(), ClassKind::Class, "", base)
     }
 
     fn star_import_for(&self, base: &str) -> Option<&str> {
@@ -812,6 +912,12 @@ impl Source {
     /// The method declaration named `name` in the first top-level type in this file.
     /// Parameter types are resolved against this source's imports.
     pub fn method_named(&self, name: &str) -> Option<(Member, usize)> {
+        self.method_named_with_arity(name, None)
+    }
+
+    /// The method declaration named `name`, preferring the overload with `arity`
+    /// parameters when the call site provides an argument count.
+    pub fn method_named_with_arity(&self, name: &str, arity: Option<usize>) -> Option<(Member, usize)> {
         let types = self.members(0, self.tokens.len(), ClassKind::Class);
         for ty in types.into_iter().filter(|m| m.is_class()) {
             let (lo, hi) = ty.body?;
@@ -820,7 +926,12 @@ impl Source {
                 .into_iter()
                 .filter(|m| m.is_method() && m.name == name)
                 .collect();
-            let Some(member) = methods.first().cloned() else { continue; };
+            let Some(member) = arity
+                .and_then(|n| methods.iter().find(|m| m.params.len() == n).cloned())
+                .or_else(|| methods.first().cloned())
+            else {
+                continue;
+            };
             let same_name = methods.len();
             return Some((Member {
                 params: member.params.iter().map(|p| self.resolve_type(p)).collect(),
@@ -859,7 +970,123 @@ impl Source {
             .into_iter()
             .find(|m| m.is_field() && m.name == self.s(receiver))?;
         let class = self.resolve_type(&field.ty);
-        (!class.is_empty()).then(|| Call { class, method: self.s(token).to_owned() })
+        if class.is_empty() {
+            return None;
+        }
+        let open = token + 1;
+        let close = self.matching(open, self.tokens.len());
+        let arg_types = self
+            .argument_ranges(open, close)
+            .into_iter()
+            .map(|(start, end)| self.argument_type(start, end, token))
+            .collect();
+        Some(Call { class, method: self.s(token).to_owned(), arg_types })
+    }
+
+    fn argument_ranges(&self, open: usize, close: usize) -> Vec<(usize, usize)> {
+        if close <= open + 1 {
+            return Vec::new();
+        }
+        let mut ranges = Vec::new();
+        let mut start = open + 1;
+        let mut depth = 0i32;
+        for k in open + 1..close {
+            if self.punct(k) == Some(',') && depth == 0 {
+                if start < k {
+                    ranges.push((start, k));
+                }
+                start = k + 1;
+            } else {
+                depth = (depth + self.delta(k, true)).max(0);
+            }
+        }
+        if start < close {
+            ranges.push((start, close));
+        }
+        ranges
+    }
+
+    fn argument_type(&self, start: usize, end: usize, call_token: usize) -> Option<String> {
+        let first = self.tokens.get(start)?;
+        let last = self.tokens.get(end.checked_sub(1)?)?;
+        let text = self.text[first.start..last.end].trim();
+        if text == "null" {
+            return None;
+        }
+        if text.starts_with('"') || text.starts_with('\'') {
+            return Some("java.lang.String".into());
+        }
+        if let Some(name) = text.strip_prefix("new ").and_then(|s| s.split(['(', '[', '<', ' ']).next()) {
+            if !name.is_empty() {
+                return Some(self.resolve_type(name));
+            }
+        }
+        if start + 1 == end && self.tokens[start].ident {
+            let name = self.s(start);
+            if let Some(method) = self.enclosing_method(call_token) {
+                if let Some(ty) = self.method_parameter_type(&method, name) {
+                    return Some(self.resolve_type(&ty));
+                }
+                if let Some(ty) = self.local_variable_type(&method, name, call_token) {
+                    return Some(self.resolve_type(&ty));
+                }
+            }
+            if let Some((lo, hi, kind)) = self.named_type_context(self.tokens[call_token].start) {
+                if let Some(field) = self
+                    .members(lo, hi, kind)
+                    .into_iter()
+                    .find(|m| m.is_field() && m.name == name)
+                {
+                    return Some(self.resolve_type(&field.ty));
+                }
+            }
+        }
+        None
+    }
+
+    fn enclosing_method(&self, token: usize) -> Option<Member> {
+        let (lo, hi, kind) = self.named_type_context(self.tokens.get(token)?.start)?;
+        self.members(lo, hi, kind)
+            .into_iter()
+            .find(|m| m.is_method() && self.contains(m, self.tokens[token].start))
+    }
+
+    fn method_parameter_type(&self, method: &Member, name: &str) -> Option<String> {
+        // `tok_start` includes annotations such as `@RequestMapping("/list.do")`;
+        // start at the declaration name so the annotation's parentheses are not
+        // mistaken for the method parameter list.
+        let open = (method.name_tok + 1..method.tok_end).find(|&k| self.punct(k) == Some('('))?;
+        let close = self.matching(open, method.tok_end);
+        for (start, end) in self.argument_ranges(open, close) {
+            let name_token = (start..end).rfind(|&k| self.tokens[k].ident)?;
+            if self.s(name_token) == name {
+                let indices: Vec<usize> = (start..name_token + 1).collect();
+                return self.param_type(&indices);
+            }
+        }
+        None
+    }
+
+    fn local_variable_type(&self, method: &Member, name: &str, before: usize) -> Option<String> {
+        let body = self.header_end(method.tok_start, method.tok_end).0;
+        let mut start = body + 1;
+        for k in body + 1..before {
+            if matches!(self.punct(k), Some(';') | Some('{') | Some('}')) {
+                start = k + 1;
+            }
+            if self.s(k) != name || !self.tokens[k].ident {
+                continue;
+            }
+            let next = self.punct(k + 1);
+            if !matches!(next, Some('=') | Some(';') | Some(',')) {
+                continue;
+            }
+            let indices: Vec<usize> = (start..k + 1).collect();
+            if let Some(ty) = self.param_type(&indices) {
+                return Some(ty);
+            }
+        }
+        None
     }
 
     fn named_type_context(&self, caret: usize) -> Option<(usize, usize, ClassKind)> {

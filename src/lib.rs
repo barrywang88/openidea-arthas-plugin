@@ -23,14 +23,16 @@ struct Arthas;
 impl Plugin for Arthas {
     fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
         let settings = settings();
+        // Every open project: the caret's module often uses types of a sibling one.
+        let mut sources = ProjectSources::open();
         // Only commands about the caret's element read the editor.
-        let found = if commands::reads_editor(id) { at_caret(ctx)? } else { None };
+        let found = if commands::reads_editor(id) { at_caret(ctx, &mut sources)? } else { None };
         let (located, source) = match found {
             Some((src, located)) => (Some(located), src),
             None => (None, java::Source::new("")),
         };
         let json = setting_string("jsonLib").unwrap_or_default();
-        let mut sampler = Sampler::new(Box::new(ProjectSources::new(ctx.project())), JsonLib::from_setting(&json));
+        let mut sampler = Sampler::new(Box::new(sources), JsonLib::from_setting(&json));
         let command = match commands::generate(id, located.as_ref(), &settings, &mut sampler, &source) {
             Ok(Some(command)) => command,
             Ok(None) => return Err(Error::NotFound(format!("command {id}"))),
@@ -42,9 +44,9 @@ impl Plugin for Arthas {
         };
         host::copy_to_clipboard(&command)?;
         let title = if chinese() {
-            "Arthas Idea 0.1.5 — 命令已复制"
+            "Arthas Idea 0.1.12 — 命令已复制"
         } else {
-            "Arthas Idea 0.1.5 — command copied"
+            "Arthas Idea 0.1.12 — command copied"
         };
         let mut body = command.clone();
         if id == "vmtool" {
@@ -60,8 +62,59 @@ impl Plugin for Arthas {
                 body.push_str(hint);
             }
         }
+        let missing = sampler.missing().to_vec();
+        let denied = sampler.denied_roots().to_vec();
+        if !missing.is_empty() {
+            body.push_str(&missing_hint(&missing, &denied));
+        }
         host::notify(NotificationLevel::Info, title, &body);
+        if !missing.is_empty() && !denied.is_empty() {
+            offer_permission(&denied);
+        }
         Ok(Some(command))
+    }
+}
+
+/// What to tell the user about the project types whose source was not found: their
+/// fields are missing from the sample JSON, which is why it can come out as `{}`.
+fn missing_hint(missing: &[String], denied: &[String]) -> String {
+    let list = missing.iter().map(|t| format!("\n  - {t}")).collect::<String>();
+    let grant = if denied.is_empty() {
+        String::new()
+    } else {
+        let dirs = denied.join(", ");
+        if chinese() {
+            format!("\n\n这些类型不在已打开的项目里，插件已尝试直接读取 {dirs}，但没有读取权限。授予 fs.read 后即可生成完整 JSON。")
+        } else {
+            format!("\n\nThese types are in no open project; reading {dirs} directly was refused. Grant fs.read to get the full JSON.")
+        }
+    };
+    if chinese() {
+        format!("\n\n未找到以下类型的源码，其字段未写入示例 JSON（请确认对应模块已在 OpenIDEA 中打开）：{list}{grant}")
+    } else {
+        format!(
+            "\n\nNo source found for these types, so their fields are missing from the sample JSON (open their module in OpenIDEA):{list}{grant}"
+        )
+    }
+}
+
+/// Offers the permissions page, where the `fs.read` grant that reads the modules which
+/// are not open can be given.
+fn offer_permission(denied: &[String]) {
+    let dirs = denied.join(", ");
+    let (title, body) = if chinese() {
+        (
+            "Arthas Idea — 需要读取权限",
+            format!("读取 {dirs} 需要 fs.read 权限，授予后跨模块的查询对象就能生成完整 JSON。是否打开权限页？"),
+        )
+    } else {
+        (
+            "Arthas Idea — read permission needed",
+            format!("Reading {dirs} needs an fs.read grant; with it a query object of another module gets its full JSON. Open the permissions page?"),
+        )
+    };
+    if host::confirm(title, &body).unwrap_or(false) {
+        let _ = host::open_permissions();
     }
 }
 
@@ -90,7 +143,7 @@ fn settings() -> commands::Settings {
 }
 
 /// The type, method or field at the caret of the focused Java editor.
-fn at_caret(ctx: &Invocation) -> Result<Option<(java::Source, java::Located)>, Error> {
+fn at_caret(ctx: &Invocation, sources: &mut ProjectSources) -> Result<Option<(java::Source, java::Located)>, Error> {
     let editor = ctx.editor().ok_or("no file is open in the editor")?;
     let document = editor.document()?;
     if editor.language() != "java" && !editor.path().ends_with(".java") {
@@ -105,18 +158,21 @@ fn at_caret(ctx: &Invocation) -> Result<Option<(java::Source, java::Located)>, E
     // receiver from the current class field and then read the target declaration
     // from the project when it is available.
     if let Some(call) = source.call_at(offset) {
-        let target = ctx.project().and_then(|project| {
-            let mut sources = ProjectSources::new(Some(project));
-            sources.source(&call.class)
-        });
+        let inferred = inferred_call_member(&call);
+        let target = sources.source(&call.class);
         let (context_source, member, same_name) = match target {
             Some(target) => {
-                let (member, same_name) = target
-                    .method_named(&call.method)
-                    .unwrap_or_else(|| (java::Member::method_stub(&call.method), 0));
-                (target, member, same_name)
+                let arity = Some(call.arg_types.len());
+                let declaration = target.method_named_with_arity(&call.method, arity);
+                match declaration.or_else(|| inferred.clone().map(|m| (m, 0))) {
+                    Some((member, same_name)) => (target, member, same_name),
+                    None => (target, java::Member::method_stub(&call.method), 0),
+                }
             }
-            None => (source, java::Member::method_stub(&call.method), 0),
+            None => match inferred {
+                Some(member) => (source, member, 0),
+                None => (source, java::Member::method_stub(&call.method), 0),
+            },
         };
         return Ok(Some((
             context_source,
@@ -125,6 +181,19 @@ fn at_caret(ctx: &Invocation) -> Result<Option<(java::Source, java::Located)>, E
     }
 
     Ok(source.locate(offset).map(|located| (source, located)))
+}
+
+
+fn inferred_call_member(call: &java::Call) -> Option<java::Member> {
+    // Keep the call arity even when one argument cannot be resolved. A call such as
+    // `service.pageListRows(query)` must never degrade to `pageListRows()` merely
+    // because the project source for `query` is outside the current OpenIDEA project.
+    let params = call
+        .arg_types
+        .iter()
+        .map(|ty| ty.clone().unwrap_or_else(|| "java.lang.Object".into()))
+        .collect();
+    Some(java::Member::inferred_method(&call.method, params))
 }
 
 fn chinese() -> bool {
@@ -219,6 +288,130 @@ mod tests {
             out.as_deref(),
             Some("watch com.wumart.scm.wms.is.api.service.grs.GrsPickTaskService pageListRows '{params,returnObj,throwExp}' -n 10 -x 3")
         );
+    }
+
+    #[test]
+    fn vmtool_call_site_infers_parameter_type_when_service_source_is_unavailable() {
+        let host = MockHost::install();
+        host.add_file(
+            "src/main/java/com/wumart/scm/wms/is/api/query/grs/GrsPickTaskQuery.java",
+            "package com.wumart.scm.wms.is.api.query.grs; public class GrsPickTaskQuery { private long whId; private String pickTaskNo; }",
+        );
+        let text = "package com.wumart.scm.wms.web.controller.grs;\nimport com.wumart.scm.wms.is.api.query.grs.GrsPickTaskQuery;\nimport com.wumart.scm.wms.is.api.service.grs.GrsPickTaskService;\nclass GrsPickTaskController { private GrsPickTaskService grsPickTaskService; void list() { GrsPickTaskQuery query = new GrsPickTaskQuery(); grsPickTaskService.pageListRows(query); } }\n";
+        let line = text.lines().position(|line| line.contains("pageListRows")).unwrap() as u32;
+        let line_text = text.lines().nth(line as usize).unwrap();
+        let column = (line_text.find("pageListRows").unwrap() + 3) as u32;
+        host.open_editor(
+            "/project/src/main/java/com/wumart/scm/wms/web/controller/grs/GrsPickTaskController.java",
+            "java",
+            text,
+            &[(line, column, line, column)],
+        );
+
+        let out = Arthas.run_command("vmtool", &host.invocation(), None).unwrap().unwrap();
+        assert!(out.contains(
+            r#"pageListRows(@com.alibaba.fastjson.JSON@parseObject("{\"whId\":0,\"pickTaskNo\":\" \"}",@com.wumart.scm.wms.is.api.query.grs.GrsPickTaskQuery@class))"#
+        ));
+        assert!(!out.contains("pageListRows()"));
+    }
+
+    #[test]
+    fn actual_grs_page_list_rows_call_infers_query_argument() {
+        let host = MockHost::install();
+        host.add_file(
+            "src/main/java/com/wumart/scm/wms/is/api/service/grs/GrsPickTaskService.java",
+            r#"package com.wumart.scm.wms.is.api.service.grs;
+               import com.wumart.scm.wms.is.api.query.grs.GrsPickTaskQuery;
+               interface GrsPickTaskService {
+                   PagedResultsResponse<GrsPickTaskExportLineDTO> pageListRows(GrsPickTaskQuery query);
+               }"#,
+        );
+        host.add_file(
+            "src/main/java/com/wumart/scm/wms/is/api/query/grs/GrsPickTaskQuery.java",
+            r#"package com.wumart.scm.wms.is.api.query.grs;
+               class GrsPickTaskQuery { private Long whId; private String pickTaskNo; }"#,
+        );
+        let text = r#"package com.wumart.scm.wms.web.controller.grs;
+import com.wumart.scm.wms.is.api.query.grs.GrsPickTaskQuery;
+import com.wumart.scm.wms.is.api.service.grs.GrsPickTaskService;
+class GrsPickTaskController {
+    private GrsPickTaskService grsPickTaskService;
+    void list(GrsPickTaskQuery query) {
+        PagedResultsResponse<GrsPickTaskExportLineDTO> result = grsPickTaskService.pageListRows(query);
+    }
+}
+"#;
+        let line = text.lines().position(|line| line.contains("pageListRows")).unwrap() as u32;
+        let line_text = text.lines().nth(line as usize).unwrap();
+        let column = (line_text.find("pageListRows").unwrap() + 3) as u32;
+        host.open_editor(
+            "/project/src/main/java/com/wumart/scm/wms/web/controller/grs/GrsPickTaskController.java",
+            "java",
+            text,
+            &[(line, column, line, column)],
+        );
+        let out = Arthas.run_command("vmtool", &host.invocation(), None).unwrap().unwrap();
+        assert!(out.contains(
+            r#"pageListRows(@com.alibaba.fastjson.JSON@parseObject("{\"whId\":0,\"pickTaskNo\":\" \"}",@com.wumart.scm.wms.is.api.query.grs.GrsPickTaskQuery@class))"#
+        ));
+        assert!(!out.contains("pageListRows()"));
+    }
+
+    #[test]
+    fn vmtool_call_keeps_typed_parameter_when_dto_source_is_unavailable() {
+        let host = MockHost::install();
+        let text = r#"package p;
+import q.GrsPickTaskQuery;
+import q.GrsPickTaskService;
+class Controller {
+    private GrsPickTaskService service;
+    @RequestMapping("/list.do")
+    void list(GrsPickTaskQuery query) { service.pageListRows(query); }
+}
+"#;
+        let line = text.lines().position(|line| line.contains("pageListRows")).unwrap() as u32;
+        let line_text = text.lines().nth(line as usize).unwrap();
+        let column = (line_text.find("pageListRows").unwrap() + 3) as u32;
+        host.open_editor("/project/Controller.java", "java", text, &[(line, column, line, column)]);
+        let out = Arthas.run_command("vmtool", &host.invocation(), None).unwrap().unwrap();
+        assert!(out.contains(
+            r#"pageListRows(@com.alibaba.fastjson.JSON@parseObject("{}",@q.GrsPickTaskQuery@class))"#
+        ));
+        assert!(!out.contains("pageListRows(null)"));
+    }
+
+    #[test]
+    fn a_call_site_finds_the_service_and_dto_in_another_open_project() {
+        // The controller is open in this window's project; the service and its query object
+        // live in another module, which OpenIDEA opens as a project of its own.
+        let host = MockHost::install();
+        host.add_project("/other");
+        host.add_file(
+            "/other/wms-is-api/src/main/java/com/wumart/scm/wms/is/api/service/grs/GrsPickTaskService.java",
+            "package com.wumart.scm.wms.is.api.service.grs;\
+             import com.wumart.scm.wms.is.api.query.grs.GrsPickTaskQuery;\
+             public interface GrsPickTaskService { void pageListRows(GrsPickTaskQuery query); }",
+        );
+        host.add_file(
+            "/other/wms-is-api/src/main/java/com/wumart/scm/wms/is/api/query/grs/GrsPickTaskQuery.java",
+            "package com.wumart.scm.wms.is.api.query.grs;\
+             public class GrsPickTaskQuery { private Long whId; private String pickTaskNo; }",
+        );
+        let text = "package com.wumart.scm.wms.web.controller.grs;\nimport com.wumart.scm.wms.is.api.query.grs.GrsPickTaskQuery;\nimport com.wumart.scm.wms.is.api.service.grs.GrsPickTaskService;\nclass GrsPickTaskController { private GrsPickTaskService grsPickTaskService; void list(GrsPickTaskQuery query) { grsPickTaskService.pageListRows(query); } }\n";
+        let line = text.lines().position(|line| line.contains("pageListRows")).unwrap() as u32;
+        let line_text = text.lines().nth(line as usize).unwrap();
+        let column = (line_text.find("pageListRows").unwrap() + 3) as u32;
+        host.open_editor(
+            "/project/src/main/java/com/wumart/scm/wms/web/controller/grs/GrsPickTaskController.java",
+            "java",
+            text,
+            &[(line, column, line, column)],
+        );
+
+        let out = Arthas.run_command("vmtool", &host.invocation(), None).unwrap().unwrap();
+        assert!(out.contains(
+            r#"pageListRows(@com.alibaba.fastjson.JSON@parseObject("{\"whId\":0,\"pickTaskNo\":\" \"}",@com.wumart.scm.wms.is.api.query.grs.GrsPickTaskQuery@class))"#
+        ), "{out}");
     }
 
     #[test]

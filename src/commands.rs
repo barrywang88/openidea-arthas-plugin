@@ -213,7 +213,7 @@ const NON_STATIC_CONDITION: &str =
 /// separate: putting `--limit` on the invoke template changes its meaning.
 fn vmtool_instances(class: &str, s: &Settings) -> String {
     format!(
-        "vmtool -x 1 --action getInstances --className {} --limit {}",
+        "vmtool -x  1 --action getInstances --className {}  --limit {}",
         class, s.vmtool_limit
     )
 }
@@ -357,7 +357,7 @@ mod tests {
         );
         assert_eq!(
             generate_at("vmtool-instances", "class A").unwrap().unwrap(),
-            "vmtool -x 1 --action getInstances --className p.A --limit 5"
+            "vmtool -x  1 --action getInstances --className p.A  --limit 5"
         );
         assert_eq!(generate_at("trace", "class A").unwrap().unwrap(), "trace p.A * -n 10 --skipJDKMethod false");
         let src = Source::new("package p; class A {}");
