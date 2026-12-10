@@ -1,6 +1,6 @@
 id = "io.github.barrywang.arthas"
 name = "Arthas Idea"
-version = "0.1.12"
+version = "0.1.13"
 description = "Generate Arthas commands (watch, trace, stack, tt, ognl, ...) for the Java class, method or field at the caret. A port of arthas-idea-plugin."
 authors = ["barrywang"]
 license = "Apache-2.0"
@@ -12,13 +12,11 @@ activation = ["on-command:*"]
 
 [capabilities]
 required = ["editor.read", "clipboard", "project.read"]
-# A module that is not open in the IDE (or only attached to an open one) cannot be read
-# through `project.read`; this grant lets the plugin read the sibling modules on disk, so
-# a query or DTO of another module gets all of its fields in the sample JSON.
-optional = ["fs.read:/Users/barrywang/IdeaProjects/logistics"]
 
 [capabilities.reasons]
-"fs.read:/Users/barrywang/IdeaProjects/logistics" = "Reads the Java sources of the Maven modules that are not open in the IDE, so a query object or DTO of another module gets all of its fields in the sample JSON."
+"editor.read" = "Reads the focused Java editor and selection to identify the class, method, or field at the caret."
+"clipboard" = "Copies the generated Arthas command to the clipboard."
+"project.read" = "Reads Java sources from projects opened in OpenIDEA so cross-module DTO and query fields can be included in vmtool JSON."
 
 [contributes.settings]
 schema = "settings.schema.json"
