@@ -59,6 +59,25 @@ impl Member {
     pub fn is_method(&self) -> bool {
         self.kind == MemberKind::Method
     }
+
+    /// A method target recovered from a call site when its declaration is outside the
+    /// currently open file and the project source is unavailable.
+    pub fn method_stub(name: &str) -> Self {
+        Member {
+            kind: MemberKind::Method,
+            name: name.to_owned(),
+            class_kind: ClassKind::Class,
+            params: Vec::new(),
+            raw_params: Vec::new(),
+            is_static: false,
+            is_final: false,
+            ty: String::new(),
+            tok_start: 0,
+            tok_end: 0,
+            name_tok: 0,
+            body: None,
+        }
+    }
 }
 
 /// A field as far as a sample value needs to know it.
@@ -129,6 +148,14 @@ pub fn split_generics(ty: &str) -> (&str, Vec<&str>) {
         }
         Some(open) => (&ty[..open], Vec::new()),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    /// Fully qualified type of the receiver, resolved from the current file's imports.
+    pub class: String,
+    /// Name of the invoked method.
+    pub method: String,
 }
 
 #[derive(Debug)]
@@ -422,7 +449,25 @@ impl Source {
     /// A method or constructor declaration whose header is tokens `[start, end)`.
     fn method_decl(&self, start: usize, end: usize) -> Option<Member> {
         let mut depth = 0i32;
-        for k in start..end {
+        let mut k = start;
+        while k < end {
+            // An annotation such as `@RequestMapping("/list.do")` is part of a
+            // declaration header, not a method named `RequestMapping`. Skipping its
+            // optional argument list prevents annotated methods from becoming `<init>`.
+            if self.punct(k) == Some('@') {
+                let mut next = k + 1;
+                while next + 1 < end && self.tokens[next].ident && self.punct(next + 1) == Some('.') {
+                    next += 2;
+                }
+                if next < end && self.tokens[next].ident {
+                    next += 1;
+                }
+                if self.punct(next) == Some('(') {
+                    next = self.matching(next, end).saturating_add(1);
+                }
+                k = next;
+                continue;
+            }
             if self.punct(k) == Some('=') && self.assigns(start, k + 1) {
                 return None; // a field whose initializer calls a method
             }
@@ -454,6 +499,7 @@ impl Source {
                 });
             }
             depth = (depth + self.delta(k, false)).max(0);
+            k += 1;
         }
         None
     }
@@ -761,6 +807,73 @@ impl Source {
             .or_else(|| self.star_imports.iter().rev().find(|pkg| !pkg.starts_with("java.")))
             .or_else(|| self.star_imports.last())
             .map(String::as_str)
+    }
+
+    /// The method declaration named `name` in the first top-level type in this file.
+    /// Parameter types are resolved against this source's imports.
+    pub fn method_named(&self, name: &str) -> Option<(Member, usize)> {
+        let types = self.members(0, self.tokens.len(), ClassKind::Class);
+        for ty in types.into_iter().filter(|m| m.is_class()) {
+            let (lo, hi) = ty.body?;
+            let methods: Vec<Member> = self
+                .members(lo, hi, ty.class_kind)
+                .into_iter()
+                .filter(|m| m.is_method() && m.name == name)
+                .collect();
+            let Some(member) = methods.first().cloned() else { continue; };
+            let same_name = methods.len();
+            return Some((Member {
+                params: member.params.iter().map(|p| self.resolve_type(p)).collect(),
+                raw_params: member.params.clone(),
+                ty: self.resolve_type(&member.ty),
+                ..member
+            }, same_name));
+        }
+        None
+    }
+
+    /// Finds a simple instance call such as `grsPickTaskService.pageListRows(...)`
+    /// at the caret. OpenIDEA does not expose IntelliJ's PSI/resolve model, so the
+    /// receiver type is recovered from a field declaration in the current class.
+    pub fn call_at(&self, caret: usize) -> Option<Call> {
+        let token = self
+            .tokens
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.ident && t.start <= caret && caret < t.end)
+            .map(|(i, _)| i)?;
+        if !self.tokens.get(token + 1).is_some_and(|_| self.punct(token + 1) == Some('('))
+            || self.punct(token.checked_sub(1)?) != Some('.')
+        {
+            return None;
+        }
+        let receiver = token.checked_sub(2)?;
+        let receiver_token = self.tokens.get(receiver)?;
+        if !receiver_token.ident {
+            return None;
+        }
+
+        let (lo, hi, kind) = self.named_type_context(caret)?;
+        let field = self
+            .members(lo, hi, kind)
+            .into_iter()
+            .find(|m| m.is_field() && m.name == self.s(receiver))?;
+        let class = self.resolve_type(&field.ty);
+        (!class.is_empty()).then(|| Call { class, method: self.s(token).to_owned() })
+    }
+
+    fn named_type_context(&self, caret: usize) -> Option<(usize, usize, ClassKind)> {
+        let mut members = self.members(0, self.tokens.len(), ClassKind::Class);
+        let mut range = (0, self.tokens.len());
+        let mut kind = ClassKind::Class;
+        let mut found = false;
+        while let Some(c) = members.iter().find(|m| m.is_class() && self.contains(m, caret)) {
+            range = c.body?;
+            kind = c.class_kind;
+            members = self.members(range.0, range.1, kind);
+            found = true;
+        }
+        found.then_some((range.0, range.1, kind))
     }
 
     /// What the caret points at: its type, and the method or field it is in.

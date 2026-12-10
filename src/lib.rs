@@ -13,7 +13,7 @@ mod commands;
 mod java;
 mod sample;
 
-use sample::{JsonLib, ProjectSources, Sampler};
+use sample::{JsonLib, ProjectSources, Sampler, Sources};
 use openidea_plugin::host::{self, setting_number, setting_string};
 use openidea_plugin::{Error, Invocation, NotificationLevel, Plugin, Position, register_plugin};
 
@@ -42,9 +42,9 @@ impl Plugin for Arthas {
         };
         host::copy_to_clipboard(&command)?;
         let title = if chinese() {
-            "Arthas Idea 0.1.3 — 命令已复制"
+            "Arthas Idea 0.1.5 — 命令已复制"
         } else {
-            "Arthas Idea 0.1.3 — command copied"
+            "Arthas Idea 0.1.5 — command copied"
         };
         let mut body = command.clone();
         if id == "vmtool" {
@@ -99,6 +99,31 @@ fn at_caret(ctx: &Invocation) -> Result<Option<(java::Source, java::Located)>, E
     let position = editor.selections()?.first().map(|r| r.start).unwrap_or(Position::new(0, 0));
     let offset = openidea_plugin::text::offset(&document.text, position).unwrap_or(0);
     let source = java::Source::new(&document.text);
+
+    // Prefer the method call under the caret over the enclosing controller method.
+    // The OpenIDEA SDK has text/editor context but no IntelliJ PSI, so resolve the
+    // receiver from the current class field and then read the target declaration
+    // from the project when it is available.
+    if let Some(call) = source.call_at(offset) {
+        let target = ctx.project().and_then(|project| {
+            let mut sources = ProjectSources::new(Some(project));
+            sources.source(&call.class)
+        });
+        let (context_source, member, same_name) = match target {
+            Some(target) => {
+                let (member, same_name) = target
+                    .method_named(&call.method)
+                    .unwrap_or_else(|| (java::Member::method_stub(&call.method), 0));
+                (target, member, same_name)
+            }
+            None => (source, java::Member::method_stub(&call.method), 0),
+        };
+        return Ok(Some((
+            context_source,
+            java::Located { class: call.class, member: Some(member), same_name },
+        )));
+    }
+
     Ok(source.locate(offset).map(|located| (source, located)))
 }
 
@@ -174,6 +199,36 @@ mod tests {
         let note = &host.notifications()[0];
         assert_eq!((note.level, note.body.as_str()), (NotificationLevel::Warning, "请将光标放在字段上。"));
         assert!(host.clipboard().is_none());
+    }
+
+    #[test]
+    fn a_call_site_targets_the_injected_service_method() {
+        let host = MockHost::install();
+        host.add_file(
+            "src/main/java/com/wumart/scm/wms/is/api/service/grs/GrsPickTaskService.java",
+            "package com.wumart.scm.wms.is.api.service.grs; interface GrsPickTaskService { void pageListRows(Object query); }",
+        );
+        let text = "package com.wumart.scm.wms.web.controller.grs;\nimport com.wumart.scm.wms.is.api.service.grs.GrsPickTaskService;\nclass GrsPickTaskController { private GrsPickTaskService grsPickTaskService; void list(Object query) { grsPickTaskService.pageListRows(query); } }\n";
+        let line = text.lines().position(|line| line.contains("pageListRows")).unwrap() as u32;
+        let line_text = text.lines().nth(line as usize).unwrap();
+        let column = (line_text.find("pageListRows").unwrap() + 3) as u32;
+        host.open_editor("/project/src/main/java/com/wumart/scm/wms/web/controller/grs/GrsPickTaskController.java", "java", text, &[(line, column, line, column)]);
+
+        let out = Arthas.run_command("watch", &host.invocation(), None).unwrap();
+        assert_eq!(
+            out.as_deref(),
+            Some("watch com.wumart.scm.wms.is.api.service.grs.GrsPickTaskService pageListRows '{params,returnObj,throwExp}' -n 10 -x 3")
+        );
+    }
+
+    #[test]
+    fn annotated_methods_are_not_misread_as_constructors() {
+        let host = MockHost::install();
+        let text = "package p; class Controller { @RequestMapping(\"/list.do\") public void list() {} }\n";
+        let column = text.find("list()").unwrap() as u32 + 1;
+        host.open_editor("/project/Controller.java", "java", text, &[(0, column, 0, column)]);
+        let out = Arthas.run_command("watch", &host.invocation(), None).unwrap();
+        assert_eq!(out.as_deref(), Some("watch p.Controller list '{params,returnObj,throwExp}' -n 10 -x 3"));
     }
 
     #[test]
